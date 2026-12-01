@@ -1,0 +1,131 @@
+Entername: Build APK From Uploaded ZIP
+
+on:
+  # تلقائي: أي رفع (push) يحتوي ملف zip يبلّش البناء بدون ضغط
+  push:
+    paths:
+      - '*.zip'
+      - '**/*.zip'
+      - '.github/workflows/build-from-zip.yml'
+  # يدوي (اختياري)
+  workflow_dispatch:
+    inputs:
+      zip_path:
+        description: 'مسار ملف ZIP داخل المستودع (اختياري)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-from-zip:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Locate and extract ZIP archive
+        id: extract_zip
+        env:
+          ZIP_INPUT: ${{ inputs.zip_path }}
+        run: |
+          set -e
+          mkdir -p extracted_src
+          TARGET_ZIP="$ZIP_INPUT"
+
+          # 1) المسار اليدوي إن وُجد
+          if [ -n "$TARGET_ZIP" ] && [ ! -f "$TARGET_ZIP" ]; then
+            echo "[!] المسار اليدوي غير موجود، سيتم البحث تلقائياً"
+            TARGET_ZIP=""
+          fi
+
+          # 2) آخر ملف zip تم رفعه/تعديله في المستودع
+          if [ -z "$TARGET_ZIP" ]; then
+            TARGET_ZIP=$(git log -1 --diff-filter=AM --name-only --pretty=format: -- '*.zip' | grep -v '^$' | head -n 1 || true)
+          fi
+
+          # 3) أي ملف zip موجود
+          if [ -z "$TARGET_ZIP" ] || [ ! -f "$TARGET_ZIP" ]; then
+            TARGET_ZIP=$(find . -maxdepth 5 -iname "*.zip" -not -path "./extracted_src/*" -not -path "./.git/*" | head -n 1)
+          fi
+
+          if [ -z "$TARGET_ZIP" ] || [ ! -f "$TARGET_ZIP" ]; then
+            echo "[-] لم يتم العثور على أي ملف .zip داخل المستودع."
+            exit 1
+          fi
+
+          echo "[+] جاري فك ضغط الملف: $TARGET_ZIP"
+          unzip -o -q "$TARGET_ZIP" -d extracted_src
+          rm -rf extracted_src/__MACOSX
+
+          # اكتشاف جذر المشروع: أقرب settings.gradle إلى الأعلى
+          SETTINGS=$(find extracted_src -type f \( -name "settings.gradle" -o -name "settings.gradle.kts" \) | awk '{print gsub("/","/"), $0}' | sort -n | head -n 1 | cut -d' ' -f2-)
+          if [ -n "$SETTINGS" ]; then
+            PROJ_DIR=$(dirname "$SETTINGS")
+          else
+            APP_GRADLE=$(find extracted_src -type f \( -path "*/app/build.gradle" -o -path "*/app/build.gradle.kts" \) | head -n 1)
+            if [ -n "$APP_GRADLE" ]; then
+              PROJ_DIR=$(dirname "$(dirname "$APP_GRADLE")")
+            else
+              echo "[-] الملف المضغوط لا يحتوي مشروع Android (لا يوجد settings.gradle ولا app/build.gradle)."
+              exit 1
+            fi
+          fi
+
+          echo "proj_dir=$PROJ_DIR" >> "$GITHUB_OUTPUT"
+          echo "[+] مجلد المشروع المكتشف: $PROJ_DIR"
+          ls -la "$PROJ_DIR"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.5'
+
+      - name: Build Debug APK automatically
+        env:
+          PROJ_DIR: ${{ steps.extract_zip.outputs.proj_dir }}
+        run: |
+          set -e
+          cd "$PROJ_DIR"
+
+          if [ -f "./gradlew" ]; then
+            sed -i 's/\r$//' ./gradlew
+            chmod +x ./gradlew
+            ./gradlew assembleDebug --no-daemon --stacktrace
+          else
+            gradle assembleDebug --no-daemon --stacktrace
+          fi
+
+          mkdir -p "$GITHUB_WORKSPACE/apk_output"
+          find . -path "*/build/outputs/apk/debug/*.apk" -exec cp {} "$GITHUB_WORKSPACE/apk_output/" \;
+
+          if ! ls "$GITHUB_WORKSPACE"/apk_output/*.apk >/dev/null 2>&1; then
+            echo "[-] لم يتم العثور على ملف APK ناتج."
+            exit 1
+          fi
+          echo "[+] تم بناء APK بنجاح:"
+          ls -la "$GITHUB_WORKSPACE/apk_output"
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Built-App-APK
+          path: apk_output/*.apk
+          if-no-files-found: error
